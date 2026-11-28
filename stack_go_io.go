@@ -63,6 +63,10 @@ type goPlatformIO interface {
 	close() error
 }
 
+type goDeviceReadPoller interface {
+	setDeviceReadEnabled(enabled bool) error
+}
+
 type goWriteback struct {
 	platformIO goPlatformIO
 }

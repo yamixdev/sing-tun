@@ -174,6 +174,13 @@ const (
 	goEpollDataWake int32 = -2
 )
 
+func (o *goLinuxIO) setDeviceReadEnabled(enabled bool) error {
+	if enabled {
+		return unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_ADD, o.tunFd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataTun})
+	}
+	return unix.EpollCtl(o.epollFd, unix.EPOLL_CTL_DEL, o.tunFd, nil)
+}
+
 func (o *goLinuxIO) wait(timeout time.Duration, events []goSocketEvent) (bool, int, error) {
 	milliseconds := -1
 	if timeout >= 0 {
@@ -355,7 +362,7 @@ func (o *goLinuxIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 			if o.device.closing.Load() {
 				return os.ErrClosed
 			}
-		case unix.EAGAIN, unix.ENOBUFS:
+		case unix.EAGAIN, unix.ENOBUFS, unix.ENOMEM:
 			o.device.droppedEngineFrames.record(o.device.stack.logger, "engine frames")
 			return errGoFrameDropped
 		default:
@@ -384,7 +391,7 @@ func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoCo
 			if o.device.closing.Load() {
 				return os.ErrClosed
 			}
-		case unix.ENOBUFS:
+		case unix.ENOBUFS, unix.ENOMEM:
 			// Before Linux 6.6, tun_alloc_skb places the whole frame in the skb head unless the
 			// virtio header carries a header length, so a large frame needs a high-order
 			// allocation, which fails with ENOBUFS under memory fragmentation.
@@ -611,7 +618,7 @@ func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
 				continue
 			}
 		}
-		if errno == unix.EAGAIN || errno == unix.ENOBUFS {
+		if errno == unix.EAGAIN || errno == unix.ENOBUFS || errno == unix.ENOMEM {
 			o.device.droppedEngineFrames.record(o.device.stack.logger, "UDP frames")
 			writeError = E.Errors(writeError, errGoFrameDropped)
 		} else if errno != 0 {

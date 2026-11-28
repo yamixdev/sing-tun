@@ -147,7 +147,6 @@ type goEngine struct {
 	reassemblyEntries    []goReassemblyEntry
 	udpUserData          goUDPUserData
 	udpNat               *UDPNat
-	transmitFrame        [1][]byte
 	exitSignal           chan struct{}
 	wokeHandlerThisBurst bool
 	tunPending           bool
@@ -202,11 +201,6 @@ type goEngine struct {
 	gsoFrame    goFrame
 }
 
-func (e *goEngine) singleFrame(packet []byte) [][]byte {
-	e.transmitFrame[0] = packet
-	return e.transmitFrame[:]
-}
-
 func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine {
 	engine := &goEngine{
 		stack:              stack,
@@ -255,6 +249,10 @@ func (e *goEngine) run() {
 	defer e.exit()
 	e.loadWindowStart = e.coarseTime.Load()
 	var readRetry ReadRetry
+	readPoller, _ := e.platformIO.(goDeviceReadPoller)
+	readPaused := false
+	readRetryNode := goWheelNode{expire: func(int64) { e.tunPending = true }}
+	defer e.wheel.cancel(&readRetryNode)
 	for {
 		parkStart := int64(time.Since(e.epoch))
 		tunReadable, eventCount, err := e.park()
@@ -279,7 +277,14 @@ func (e *goEngine) run() {
 		e.resetBurst = 0
 		e.inlineTransmitBudget = goEngineInlineBurst
 		e.platformIO.flush()
-		if tunReadable || e.tunPending {
+		if e.tunPending || (tunReadable && !readPaused) {
+			if readPaused {
+				if err = readPoller.setDeviceReadEnabled(true); err != nil {
+					e.stack.logger.Error(E.Cause(err, "go: resume device reads"))
+					return
+				}
+				readPaused = false
+			}
 			err = e.processBurst()
 			if err != nil {
 				if e.stack.closed.Load() || E.IsClosedOrCanceled(err) {
@@ -290,7 +295,16 @@ func (e *goEngine) run() {
 					return
 				}
 				e.stack.logger.Debug(E.Cause(err, "go: engine read"))
-				readRetry.Wait(err)
+				if readPoller == nil {
+					readRetry.Wait(err)
+				} else if !errors.Is(err, ErrTooManySegments) {
+					if err = readPoller.setDeviceReadEnabled(false); err != nil {
+						e.stack.logger.Error(E.Cause(err, "go: pause device reads"))
+						return
+					}
+					readPaused = true
+					e.wheel.schedule(&readRetryNode, e.refreshCoarseTime()+int64(readRetry.nextDelay()))
+				}
 			} else {
 				readRetry.Reset()
 			}
@@ -413,7 +427,6 @@ func (e *goEngine) releaseReadBuffers() {
 	e.flushPacketFrames()
 	clear(e.frames)
 	e.udpUserData.packet = nil
-	clear(e.transmitFrame[:])
 	e.packetSlots.sleep()
 	e.gsoSlots.sleep()
 	clear(e.gsoSegments[:])
@@ -648,6 +661,7 @@ func (e *goEngine) processBurst() error {
 			e.processFrame(&e.frames[index])
 		}
 		e.flushPacketUploads()
+		clear(e.frames[:count])
 		if drained || count == 0 {
 			return nil
 		}
@@ -829,7 +843,8 @@ func (e *goEngine) handleLoopbackHairpin(packet []byte, meta ForwardFrameMeta, p
 		ipHdr.SetSourceAddress(ipHdr.DestinationAddress())
 		ipHdr.SetDestinationAddress(source)
 	}
-	err := e.platformIO.writeData(e.singleFrame(packet), meta, nil, 0)
+	frame := [1][]byte{packet}
+	err := e.platformIO.writeData(frame[:], meta, nil, 0)
 	if err == errGoTransmitBlocked {
 		e.droppedHairpinFrames.record(e.stack.logger, "loopback frames")
 	} else if err != nil {
