@@ -3,6 +3,7 @@ package tun
 import (
 	"bytes"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -41,7 +42,7 @@ func TestSystemUDPPacketWithoutHeadroom(t *testing.T) {
 			buffer := buf.As(payload)
 			var err error
 			if test.version == 4 {
-				writer := &systemUDPPacketWriter4{tun: device, header: packetHeader, frontHeadroom: PacketOffset}
+				writer := &systemUDPPacketWriter4{identification: new(atomic.Uint32), tun: device, header: packetHeader, frontHeadroom: PacketOffset}
 				err = writer.WritePacket(buffer, M.SocksaddrFromNetIP(destination))
 			} else {
 				writer := &systemUDPPacketWriter6{tun: device, header: packetHeader, frontHeadroom: PacketOffset}
