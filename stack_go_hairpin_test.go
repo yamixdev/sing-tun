@@ -43,9 +43,10 @@ func (o *goHairpinTestIO) flush() {
 
 func goHairpinTestPacket(t *testing.T, ipv6 bool) []byte {
 	t.Helper()
-	encoded := "4500002c123400004006dc70c6120002c6120001303901bb10203040000000005002100003c50000deadbeef"
+	// Use a complete TCP header in the first 24-byte fragment.
+	encoded := "45000034123400004006dc68c6120002c6120001303901bb10203040000000005002100003bd0000deadbeef0000000000000000"
 	if ipv6 {
-		encoded = "6000000000180640fd000000000000000000000000000002fd000000000000000000000000000001303901bb10203040000000005002100095e80000deadbeef"
+		encoded = "6000000000200640fd000000000000000000000000000002fd000000000000000000000000000001303901bb10203040000000005002100095e00000deadbeef0000000000000000"
 	}
 	packet, err := hex.DecodeString(encoded)
 	if err != nil {
@@ -132,10 +133,10 @@ func TestGoHairpinReassemblyFlush(t *testing.T) {
 			if ipv6 {
 				headerLength = header.IPv6MinimumSize
 			}
-			for _, offset := range []int{16, 0} {
+			for _, offset := range []int{24, 0} {
 				payload := original[headerLength+offset:]
 				if offset == 0 {
-					payload = payload[:16]
+					payload = payload[:24]
 				}
 				fragment := bytes.Clone(original[:headerLength])
 				if ipv6 {

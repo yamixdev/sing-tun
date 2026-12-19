@@ -54,7 +54,7 @@ func (o *goReadRetryTestIO) flush() {}
 
 func TestGoEngineReadRetryKeepsTimersRunning(t *testing.T) {
 	platformIO := &goReadRetryTestIO{}
-	engine := newGoEngine(&Go{logger: logger.NOP()}, platformIO, 1)
+	engine := newGoEngine(&Go{logger: logger.NOP(), profile: goCompactProfile}, platformIO, 1)
 	platformIO.engine = engine
 	engine.run()
 	if !platformIO.timerExpired || platformIO.paused || platformIO.reads != 2 {

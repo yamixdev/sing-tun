@@ -47,7 +47,7 @@ func TestEtonifyJudgeDoesNotBlockDispatch(t *testing.T) {
 		t.Fatal("JudgeFlow blocked packet dispatch")
 	}
 	want := bytes.Clone(packet)
-	for range 20 {
+	for range flowHoldPerFlow + 4 {
 		s.Dispatch(packet)
 	}
 	clear(packet)
@@ -65,8 +65,8 @@ func TestEtonifyJudgeDoesNotBlockDispatch(t *testing.T) {
 			t.Fatal("held packet aliases reused input")
 		}
 	})
-	if count != 16 {
-		t.Fatalf("resumed packets=%d, want bounded batch of 16", count)
+	if count != flowHoldPerFlow {
+		t.Fatalf("resumed packets=%d, want bounded batch of %d", count, flowHoldPerFlow)
 	}
 	if s.held != 0 || len(s.judging) != 0 {
 		t.Fatal("resumed queue retained packets")
