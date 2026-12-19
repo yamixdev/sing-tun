@@ -6,6 +6,7 @@ import (
 	"net/netip"
 
 	"github.com/sagernet/nftables"
+	"github.com/sagernet/nftables/binaryutil"
 	"github.com/sagernet/nftables/expr"
 	"github.com/sagernet/sing/common"
 
@@ -16,6 +17,51 @@ func nftablesIfname(n string) []byte {
 	b := make([]byte, 16)
 	copy(b, n+"\x00")
 	return b
+}
+
+func nftablesMarkRegister(conntrack bool, store bool) expr.Any {
+	if conntrack {
+		return &expr.Ct{Key: expr.CtKeyMARK, Register: 1, SourceRegister: store}
+	}
+	return &expr.Meta{Key: expr.MetaKeyMARK, Register: 1, SourceRegister: store}
+}
+
+func (r *autoRedirect) nftablesMarkMatch(conntrack bool, op expr.CmpOp, mark uint32) []expr.Any {
+	markMask := r.ctMarkMask
+	if !conntrack {
+		markMask = r.packetMarkMask(mark)
+	}
+	return []expr.Any{
+		nftablesMarkRegister(conntrack, false),
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           binaryutil.NativeEndian.PutUint32(markMask),
+			Xor:            make([]byte, 4),
+		},
+		&expr.Cmp{Op: op, Register: 1, Data: binaryutil.NativeEndian.PutUint32(mark)},
+	}
+}
+
+// Loading the conntrack mark ends the rule for an untracked packet, while storing it alone is a
+// no-op there, so nothing that must still run for such packets may follow a conntrack update.
+func (r *autoRedirect) nftablesMarkSet(conntrack bool, mark uint32) []expr.Any {
+	markMask := r.ctMarkMask
+	if !conntrack {
+		markMask = r.packetMarkMask(mark)
+	}
+	return []expr.Any{
+		nftablesMarkRegister(conntrack, false),
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           binaryutil.NativeEndian.PutUint32(^markMask),
+			Xor:            binaryutil.NativeEndian.PutUint32(mark),
+		},
+		nftablesMarkRegister(conntrack, true),
+	}
 }
 
 func nftablesCreateExcludeDestinationIPSet(
@@ -119,10 +165,6 @@ func nftablesCreateIPConst(
 		if err != nil {
 			return nil, err
 		}
-		err = nft.Flush()
-		if err != nil {
-			return nil, err
-		}
 	}
 	return mySet, nil
 }
@@ -138,6 +180,13 @@ func nftablesCreateIPSet(
 	}
 	for _, set := range setList {
 		builder.AddSet(set)
+	}
+	if appendDefault && len(prefixList) == 0 && len(setList) == 0 {
+		if family == nftables.TableFamilyIPv4 {
+			builder.AddPrefix(netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+		} else {
+			builder.AddPrefix(netip.PrefixFrom(netip.IPv6Unspecified(), 0))
+		}
 	}
 	ipSet, err := builder.IPSet()
 	if err != nil {
@@ -156,23 +205,6 @@ func nftablesCreateIPSet(
 		if endAddr.IsValid() {
 			setElements = append(setElements, nftables.SetElement{
 				Key:         endAddr.AsSlice(),
-				IntervalEnd: true,
-			})
-		}
-	}
-	if appendDefault && len(setElements) == 0 {
-		if family == nftables.TableFamilyIPv4 {
-			setElements = append(setElements, nftables.SetElement{
-				Key: netip.IPv4Unspecified().AsSlice(),
-			}, nftables.SetElement{
-				Key:         netip.IPv4Unspecified().AsSlice(),
-				IntervalEnd: true,
-			})
-		} else {
-			setElements = append(setElements, nftables.SetElement{
-				Key: netip.IPv6Unspecified().AsSlice(),
-			}, nftables.SetElement{
-				Key:         netip.IPv6Unspecified().AsSlice(),
 				IntervalEnd: true,
 			})
 		}
@@ -215,10 +247,6 @@ func nftablesCreateIPSet(
 		}
 		setElements = setElements[len(toAdd):]
 		err := nft.SetAddElements(mySet, toAdd)
-		if err != nil {
-			return nil, err
-		}
-		err = nft.Flush()
 		if err != nil {
 			return nil, err
 		}

@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"os"
 
-	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -73,6 +72,7 @@ func (w *dnsResponseWriter) WritePacket(buffer *buf.Buffer, destination M.Socksa
 		inet4Hdr := header.IPv4(packet[headroom:])
 		inet4Hdr.Encode(&header.IPv4Fields{
 			TotalLength: uint16(size),
+			ID:          uint16(w.dispatcher.identification.Add(1)),
 			TTL:         synthesizedTTL,
 			Protocol:    uint8(header.UDPProtocolNumber),
 			SrcAddr:     destinationAddr,
@@ -106,13 +106,7 @@ func (w *dnsResponseWriter) WritePacket(buffer *buf.Buffer, destination M.Socksa
 		Length:  uint16(udpLen),
 	})
 	copy(udpHdr.Payload(), buffer.Bytes())
-	udpChecksum := ^checksum.Checksum(udpHdr.Payload(), udpHdr.CalculateChecksum(
-		header.PseudoHeaderChecksum(header.UDPProtocolNumber, ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice(), uint16(udpLen)),
-	))
-	if udpChecksum == 0 {
-		udpChecksum = 0xffff
-	}
-	udpHdr.SetChecksum(udpChecksum)
+	udpHdr.SetChecksumFromPayload(ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice())
 	if inet4Hdr, isInet4 := ipHdr.(header.IPv4); isInet4 {
 		inet4Hdr.SetChecksum(^inet4Hdr.CalculateChecksum())
 	}

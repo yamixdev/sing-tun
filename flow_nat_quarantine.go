@@ -18,6 +18,14 @@ func natNow() int64 { return int64(time.Since(natEpoch)) }
 // physical reservation is held: Port callbacks can be external code.
 func (n *portNAT) expireSelectorLocked(key natSelectorKey, entry *natSelector) {
 	delete(n.selectors, key)
+	if n.selectorsPeak > mapShrinkThreshold && len(n.selectors) <= n.selectorsPeak/mapShrinkRatio {
+		selectors := make(map[natSelectorKey]*natSelector, len(n.selectors))
+		for k, v := range n.selectors {
+			selectors[k] = v
+		}
+		n.selectors = selectors
+		n.selectorsPeak = len(selectors)
+	}
 	if entry.held {
 		entry.held = false
 		if reserver, ok := portCapability[PortWithSelectorReservation](n.port); ok {

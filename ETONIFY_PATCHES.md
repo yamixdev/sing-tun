@@ -1,15 +1,18 @@
 # Etonify sing-tun patch inventory
 
-Upstream base: `SagerNet/sing-tun` at `5c2edb183cc92eb190d41c04dedfa5519ca3e78c`.
+Upstream base: `SagerNet/sing-tun` at `1f4fbb5fdec8f79ba7ecc4775d4c882414aaf306`.
 Local-repair baseline: `bb49d6fa49afd191a642debf8a3229fdc18639b0`.
 Module path remains `github.com/sagernet/sing-tun`; Etonify Core uses an exact
 gitlink and an exact-version local Go replacement, not a moving branch.
 
 ## Upstream synchronization
 
-Merged `SagerNet/sing-tun` dev at
-`7ac0256fa09ddf7215f3a7ccd0845ed18b235c4a` on 2026-11-04. The original
-base above remains the module-version anchor, not the latest upstream tip.
+The beta.4 port uses upstream read retry, splice cleanup, UDP session refresh
+and hairpin handling. Forwarding retains the Etonify reset and DNS guards,
+selector quarantine and fixed fragment coverage with upstream pending queues.
+
+Previously merged `SagerNet/sing-tun` dev at
+`7ac0256fa09ddf7215f3a7ccd0845ed18b235c4a` on 2026-11-04. The new pin uses the beta.4 module version.
 Conflicts in dispatcher, fragment tracking and NAT ownership retain the local
 repairs below. Accepted TCP judgements now expire after the handshake, as in
 upstream, while the local RST guard is preserved.

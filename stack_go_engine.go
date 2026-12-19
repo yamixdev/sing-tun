@@ -131,8 +131,8 @@ type goEngine struct {
 	injectCount          atomic.Int32
 	injectMessage        goMessage
 	judgedMessage        goMessage
-	droppedInjectFrames  goDropCounter
-	droppedHairpinFrames goDropCounter
+	droppedInjectFrames  dropCounter
+	droppedHairpinFrames dropCounter
 	engineState          atomic.Uint32
 	exitReapPending      atomic.Bool
 	exitReapAccess       sync.Mutex
@@ -143,6 +143,9 @@ type goEngine struct {
 	resetMessage         goMessage
 	delayedAckTickNode   goWheelNode
 	reassemblyTickNode   goWheelNode
+	readRetryNode        goWheelNode
+	readRetry            ReadRetry
+	readPaused           bool
 	dispatchTickNode     goWheelNode
 	reassemblyEntries    []goReassemblyEntry
 	udpUserData          goUDPUserData
@@ -207,19 +210,19 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 		platformIO:         platformIO,
 		dispatcher:         stack.dispatcher,
 		epoch:              time.Now(),
-		frames:             make([]goFrame, goReadBatch),
-		reassemblyEntries:  make([]goReassemblyEntry, goReassemblyEntries),
+		frames:             make([]goFrame, stack.profile.readBatch),
+		reassemblyEntries:  make([]goReassemblyEntry, stack.profile.reassemblyEntries),
 		exitSignal:         make(chan struct{}),
 		flows:              stack.directory.flows,
-		flowCapacity:       max(goFlowCapacity/engineCount, 1024),
-		slabPool:           newGoSlabPool(stack.memoryPressure, max(goSlabPoolLowWater/engineCount, 8)),
+		flowCapacity:       max(stack.profile.flowCapacity/engineCount, 64),
+		slabPool:           newGoSlabPool(stack.memoryPressure, max(stack.profile.slabPoolLowWater/engineCount, 1)),
 		sequenceSeed:       maphash.MakeSeed(),
 		controlSegments:    make([][]byte, 0, 8),
 		socketEvents:       make([]goSocketEvent, goSocketEventBatch),
 		spliceSegments:     make([][]byte, 0, 8),
 		spliceIovecs:       make([]goIOVector, 0, 8),
-		packetFlows:        make(map[flowKey]*GoPacketConn, goReadBatch),
-		packetReceiveBatch: goReceiveBatchMin,
+		packetFlows:        make(map[flowKey]*GoPacketConn, stack.profile.readBatch),
+		packetReceiveBatch: stack.profile.receiveBatchMin,
 		udpSockets:         stack.directory.udpSockets,
 		tcpListeners:       stack.directory.listeners,
 	}
@@ -238,6 +241,7 @@ func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine 
 	engine.packetReadOptions.Store(new(N.ReadWaitOptions))
 	engine.delayedAckTickNode.expire = func(now int64) { engine.drainAckList(now, false) }
 	engine.reassemblyTickNode.expire = engine.expireReassemblyTick
+	engine.readRetryNode.expire = func(int64) { engine.tunPending = true }
 	engine.dispatchTickNode.expire = func(int64) { engine.dispatchStage.Flush() }
 	engine.refreshCoarseTime()
 	engine.wheel.currentTick = engine.coarseTime.Load() / goWheelTick
@@ -248,11 +252,6 @@ func (e *goEngine) run() {
 	defer close(e.exitSignal)
 	defer e.exit()
 	e.loadWindowStart = e.coarseTime.Load()
-	var readRetry ReadRetry
-	readPoller, _ := e.platformIO.(goDeviceReadPoller)
-	readPaused := false
-	readRetryNode := goWheelNode{expire: func(int64) { e.tunPending = true }}
-	defer e.wheel.cancel(&readRetryNode)
 	for {
 		parkStart := int64(time.Since(e.epoch))
 		tunReadable, eventCount, err := e.park()
@@ -277,13 +276,14 @@ func (e *goEngine) run() {
 		e.resetBurst = 0
 		e.inlineTransmitBudget = goEngineInlineBurst
 		e.platformIO.flush()
-		if e.tunPending || (tunReadable && !readPaused) {
-			if readPaused {
-				if err = readPoller.setDeviceReadEnabled(true); err != nil {
-					e.stack.logger.Error(E.Cause(err, "go: resume device reads"))
+		if tunReadable || e.tunPending {
+			if e.readPaused {
+				err = e.platformIO.setDeviceReadEnabled(true)
+				if err != nil {
+					e.stack.logger.Error(err)
 					return
 				}
-				readPaused = false
+				e.readPaused = false
 			}
 			err = e.processBurst()
 			if err != nil {
@@ -295,18 +295,15 @@ func (e *goEngine) run() {
 					return
 				}
 				e.stack.logger.Debug(E.Cause(err, "go: engine read"))
-				if readPoller == nil {
-					readRetry.Wait(err)
-				} else if !errors.Is(err, ErrTooManySegments) {
-					if err = readPoller.setDeviceReadEnabled(false); err != nil {
-						e.stack.logger.Error(E.Cause(err, "go: pause device reads"))
-						return
-					}
-					readPaused = true
-					e.wheel.schedule(&readRetryNode, e.refreshCoarseTime()+int64(readRetry.nextDelay()))
+				err = e.platformIO.setDeviceReadEnabled(false)
+				if err != nil {
+					e.stack.logger.Error(err)
+					return
 				}
+				e.readPaused = true
+				e.wheel.schedule(&e.readRetryNode, e.coarseTime.Load()+int64(e.readRetry.NextDelay()))
 			} else {
-				readRetry.Reset()
+				e.readRetry.Reset()
 			}
 		}
 		e.dispatchSocketEvents(eventCount)
@@ -410,7 +407,7 @@ func (e *goEngine) idleTimeout(timeout time.Duration) time.Duration {
 	if e.idleSince < 0 {
 		e.idleSince = now
 	}
-	releaseAt := e.idleSince + int64(goReadBufferIdle)
+	releaseAt := e.idleSince + int64(e.stack.profile.readBufferIdle)
 	if now >= releaseAt || e.slabPool.pressureLevel() != MemoryPressureNone {
 		e.releaseReadBuffers()
 		return timeout
@@ -549,7 +546,7 @@ func (e *goEngine) processSingleFrame(buffer *buf.Buffer, meta ForwardFrameMeta)
 func (e *goEngine) inject(packet []byte, meta ForwardFrameMeta) {
 	if e.injectCount.Add(1) > goInjectQueueLimit {
 		e.injectCount.Add(-1)
-		e.droppedInjectFrames.record(e.stack.logger, "frames handed over between queues")
+		e.droppedInjectFrames.record(e.stack.logger, "go: ", "frames handed over between queues")
 		return
 	}
 	options := e.packetReadOptions.Load()
@@ -648,8 +645,8 @@ func (e *goEngine) shutdown() {
 }
 
 func (e *goEngine) processBurst() error {
-	remaining := goReadBatch
-	budget := goEngineBurstBytes
+	remaining := e.stack.profile.readBatch
+	budget := e.stack.profile.engineBurstBytes
 	e.tunPending = false
 	for remaining > 0 && budget > 0 {
 		count, drained, err := e.platformIO.readBurst(e.frames[:remaining], *e.packetReadOptions.Load())
@@ -687,28 +684,51 @@ func (e *goEngine) processFrame(frame *goFrame) {
 		return
 	}
 	if parsed.fragment {
+		packet := frame.buffer.Bytes()
+		if e.dispatchStage != nil {
+			if e.dispatchStage.ReturnParsed(packet, frame.meta, &parsed) {
+				return
+			}
+			if !e.hasLocalEndpoint(&parsed) && e.dispatchStage.DispatchParsed(packet, frame.meta, &parsed) {
+				return
+			}
+		}
 		if parsed.ipVersion == 4 {
-			e.reassembleIPv4(frame.buffer.Bytes(), &parsed)
+			e.reassembleIPv4(packet, &parsed)
 		} else {
-			e.reassembleIPv6(frame.buffer.Bytes(), &parsed)
+			e.reassembleIPv6(packet, &parsed)
 		}
 		return
 	}
 	e.processParsed(frame.buffer, frame.meta, &parsed)
 }
 
+func (e *goEngine) hasLocalEndpoint(parsed *forwardPacket) bool {
+	if !parsed.hasFlow {
+		return false
+	}
+	switch parsed.protocol {
+	case uint8(header.TCPProtocolNumber):
+		return e.flows[parsed.flowKey()] != nil || parsed.isPureTCPSyn() && e.lookupListener(parsed.destination) != nil
+	case uint8(header.UDPProtocolNumber):
+		if e.udpSockets[parsed.destination] != nil || e.packetFlows[parsed.flowKey()] != nil {
+			return true
+		}
+		return len(e.stack.engines) > 1 && e.stack.directory.lookupUDPSocket(parsed.destination) != nil
+	default:
+		return false
+	}
+}
+
 func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, parsed *forwardPacket) {
 	if parsed.protocol == uint8(header.UDPProtocolNumber) {
-		if len(parsed.transport) < header.UDPMinimumSize {
+		udp := header.UDP(parsed.transport)
+		if !udp.IsValid(len(udp)) {
 			return
 		}
-		length := int(header.UDP(parsed.transport).Length())
-		if length < header.UDPMinimumSize || length > len(parsed.transport) {
-			return
-		}
-		parsed.transport = parsed.transport[:length]
+		parsed.transport = udp[:udp.Length()]
 	}
-	if e.stack.validateChecksum && !goValidateTransportChecksum(parsed) {
+	if e.stack.validateChecksum && !meta.needsChecksum && !meta.dataValid && !goValidateTransportChecksum(parsed) {
 		return
 	}
 	packet := buffer.Bytes()
@@ -770,18 +790,14 @@ func goValidateTransportChecksum(parsed *forwardPacket) bool {
 			return false
 		}
 	case uint8(header.UDPProtocolNumber):
-		if len(transport) < header.UDPMinimumSize {
-			return false
-		}
 		udpHeader := header.UDP(transport)
-		length := int(udpHeader.Length())
-		if length < header.UDPMinimumSize || length > len(transport) {
+		if !udpHeader.IsValid(len(transport)) {
 			return false
 		}
 		if udpHeader.Checksum() == 0 {
 			return parsed.ipVersion == 4
 		}
-		transport = transport[:length]
+		transport = transport[:udpHeader.Length()]
 	case uint8(header.ICMPv4ProtocolNumber):
 		return len(transport) >= header.ICMPv4MinimumSize && checksum.Checksum(transport, 0) == 0xffff
 	case uint8(header.ICMPv6ProtocolNumber):
@@ -816,6 +832,9 @@ func (e *goEngine) dropNonUnicast(parsed *forwardPacket) bool {
 	if parsed.ipVersion == 4 && destination == e.stack.broadcastAddr {
 		return true
 	}
+	if e.stack.forwardMulticast && parsed.protocol == uint8(header.UDPProtocolNumber) && destination.IsMulticast() {
+		return false
+	}
 	return !destination.IsGlobalUnicast()
 }
 
@@ -846,7 +865,7 @@ func (e *goEngine) handleLoopbackHairpin(packet []byte, meta ForwardFrameMeta, p
 	frame := [1][]byte{packet}
 	err := e.platformIO.writeData(frame[:], meta, nil, 0)
 	if err == errGoTransmitBlocked {
-		e.droppedHairpinFrames.record(e.stack.logger, "loopback frames")
+		e.droppedHairpinFrames.record(e.stack.logger, "go: ", "loopback frames")
 	} else if err != nil {
 		e.stack.logger.Trace(E.Cause(err, "go: hairpin write"))
 	}
@@ -871,6 +890,43 @@ type goReassemblyRange struct {
 	end   int
 }
 
+type goReassemblyRanges struct {
+	ranges [goReassemblyMaxRanges]goReassemblyRange
+	count  int
+}
+
+func (r *goReassemblyRanges) merge(start int, end int) bool {
+	count := r.count
+	index := 0
+	for index < count && r.ranges[index].end < start {
+		index++
+	}
+	if index == count || r.ranges[index].start > end {
+		if count == goReassemblyMaxRanges {
+			return false
+		}
+		copy(r.ranges[index+1:count+1], r.ranges[index:count])
+		r.ranges[index] = goReassemblyRange{start: start, end: end}
+		r.count = count + 1
+		return true
+	}
+	mergedStart := min(start, r.ranges[index].start)
+	mergedEnd := end
+	mergeEnd := index
+	for mergeEnd < count && r.ranges[mergeEnd].start <= end {
+		mergedEnd = max(mergedEnd, r.ranges[mergeEnd].end)
+		mergeEnd++
+	}
+	r.ranges[index] = goReassemblyRange{start: mergedStart, end: mergedEnd}
+	copy(r.ranges[index+1:], r.ranges[mergeEnd:count])
+	r.count = count - (mergeEnd - index) + 1
+	return true
+}
+
+func (r *goReassemblyRanges) complete(total int) bool {
+	return total >= 0 && r.count == 1 && r.ranges[0].start == 0 && r.ranges[0].end == total
+}
+
 type goReassemblyEntry struct {
 	active       bool
 	headerSeen   bool
@@ -884,8 +940,7 @@ type goReassemblyEntry struct {
 	totalLength  int
 	buffer       *buf.Buffer
 	headroom     int
-	ranges       [goReassemblyMaxRanges]goReassemblyRange
-	rangeCount   int
+	ranges       goReassemblyRanges
 }
 
 func (r *goReassemblyEntry) discard() {
@@ -974,7 +1029,7 @@ func (e *goEngine) reassemblyEntry(ipVersion uint8, protocol uint8, source netip
 	entry.deadline = now + int64(goReassemblyTimeout)
 	entry.headerLength = 0
 	entry.totalLength = -1
-	entry.rangeCount = 0
+	entry.ranges.count = 0
 	if e.reassemblyTickNode.slot == nil {
 		e.wheel.schedule(&e.reassemblyTickNode, entry.deadline)
 	}
@@ -1002,42 +1057,13 @@ func (e *goEngine) reassemblyAdd(entry *goReassemblyEntry, offset int, fragment 
 		return
 	}
 	copy(entry.buffer.Range(entry.headroom+offset, entry.headroom+end), fragment)
-	if !reassemblyMergeRanges(entry, offset, end) {
+	if !entry.ranges.merge(offset, end) {
 		entry.discard()
 		return
 	}
-	if entry.headerSeen && entry.totalLength >= 0 && entry.rangeCount == 1 &&
-		entry.ranges[0].start == 0 && entry.ranges[0].end == entry.totalLength {
+	if entry.headerSeen && entry.ranges.complete(entry.totalLength) {
 		e.completeReassembly(entry)
 	}
-}
-
-func reassemblyMergeRanges(entry *goReassemblyEntry, start int, end int) bool {
-	count := entry.rangeCount
-	index := 0
-	for index < count && entry.ranges[index].end < start {
-		index++
-	}
-	if index == count || entry.ranges[index].start > end {
-		if count == goReassemblyMaxRanges {
-			return false
-		}
-		copy(entry.ranges[index+1:count+1], entry.ranges[index:count])
-		entry.ranges[index] = goReassemblyRange{start: start, end: end}
-		entry.rangeCount = count + 1
-		return true
-	}
-	mergedStart := min(start, entry.ranges[index].start)
-	mergedEnd := end
-	mergeEnd := index
-	for mergeEnd < count && entry.ranges[mergeEnd].start <= end {
-		mergedEnd = max(mergedEnd, entry.ranges[mergeEnd].end)
-		mergeEnd++
-	}
-	entry.ranges[index] = goReassemblyRange{start: mergedStart, end: mergedEnd}
-	copy(entry.ranges[index+1:], entry.ranges[mergeEnd:count])
-	entry.rangeCount = count - (mergeEnd - index) + 1
-	return true
 }
 
 func (e *goEngine) completeReassembly(entry *goReassemblyEntry) {

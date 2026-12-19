@@ -167,7 +167,7 @@ type GoConn struct {
 	deathClass              uint8
 	peerWindowShift         uint8
 	localWindowShift        uint8
-	peerMSS                 uint16
+	localMSS                uint16
 	effectiveMSS            atomic.Uint32
 	lastPeerWindow          uint16
 	handshakeLength         uint8
@@ -278,6 +278,7 @@ type GoConn struct {
 	transmitterRunning bool
 	err                error
 	splicePending      *goSpliceStream
+	inspection         goInspection
 	establishedSignal  chan struct{}
 	finAckedSignal     chan struct{}
 	closeSignal        chan struct{}
@@ -314,15 +315,17 @@ func (c *GoConn) initialize(engine *goEngine, key flowKey, peer M.Socksaddr, loc
 	c.establishedSignal = make(chan struct{})
 	c.finAckedSignal = make(chan struct{})
 	c.closeSignal = make(chan struct{})
-	c.receiveCapacityMax = goReceiveCapacityMax
-	c.transmitCapacity = goTransmitCapacityMax
+	c.receiveCapacityMax = engine.stack.profile.receiveMax
+	c.transmitCapacity = engine.stack.profile.transmitMax
 	c.keepaliveIdle = tcpEstablishedTimeout
 	c.keepaliveInterval = goKeepaliveInterval
 	c.keepaliveCount = goKeepaliveCount
 	c.keepaliveEnabled = true
 	c.linger = -1
-	c.receiveChain = goSlabChain{maxSlots: goReceiveCapacityMax/goSlabSize + 1, pool: engine.slabPool, holder: &c.slabHolder}
-	c.transmitStore.chain = goSlabChain{maxSlots: goTransmitCapacityMax/goSlabSize + 1, pool: engine.slabPool, holder: &c.slabHolder}
+	c.receiveChain = goSlabChain{maxSlots: uint32(engine.stack.profile.receiveMax/goSlabSize + 1), pool: engine.slabPool, holder: &c.slabHolder}
+	c.transmitStore.chain = goSlabChain{maxSlots: uint32(engine.stack.profile.transmitMax/goSlabSize + 1), pool: engine.slabPool, holder: &c.slabHolder}
+	c.descriptors.blockMask = engine.stack.profile.descriptorBlocks - 1
+	c.descriptors.capacity = engine.stack.profile.descriptorBlocks * goDescriptorBlockCapacity
 	c.descriptors.pool = &engine.descriptorPool
 	c.timerNode.expire = func(now int64) { engine.fireConnTimer(c, now) }
 	c.engageMessage = goMessage{kind: goMessageConnEngage, conn: c}

@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 )
@@ -11,6 +12,7 @@ import (
 type OutboundQueue struct {
 	tun              *MemoryTun
 	handler          func(packets []*buf.Buffer)
+	pathMTU          atomic.Uint32
 	access           sync.Mutex
 	control          goPacketRing
 	datagram         goPacketRing
@@ -38,23 +40,110 @@ func (t *MemoryTun) NewOutboundQueue(handler func(packets []*buf.Buffer)) *Outbo
 	return queue
 }
 
-func (q *OutboundQueue) WriteBuffers(buffers []*buf.Buffer) {
-	q.access.Lock()
-	if q.closed.Load() {
-		q.access.Unlock()
-		buf.ReleaseMulti(buffers)
-		return
+func (q *OutboundQueue) SetMTU(mtu uint32) {
+	q.pathMTU.Store(mtu)
+}
+
+func (q *OutboundQueue) mtu() int {
+	deviceMTU := q.tun.MTU()
+	if pathMTU := q.pathMTU.Load(); pathMTU != 0 {
+		return min(deviceMTU, int(pathMTU))
 	}
-	wasEmpty := q.emptyLocked()
+	return deviceMTU
+}
+
+func (t *MemoryTun) segmentForMTU(packet []byte, mtu int, local bool) ([][]byte, bool) {
+	parsed, ok := parseForwardPacket(packet)
+	if !ok {
+		return nil, true
+	}
+	if parsed.ipVersion == 6 && !local && t.isLocalAddress != nil {
+		local = t.isLocalAddress(parsed.source.Addr())
+	}
+	split := parsed.splitForMTU(uint32(mtu), local)
+	switch split.kind {
+	case splitTCP:
+		return goSegmentPacket(packet, ForwardFrameMeta{
+			gsoType:        goGSOType(parsed.ipVersion),
+			gsoSize:        uint16(split.segmentSize),
+			checksumStart:  uint16(len(packet) - len(parsed.transport)),
+			checksumOffset: header.TCPChecksumOffset,
+		})
+	case splitIPv4:
+		ip := header.IPv4(packet)
+		if local && !parsed.fragment {
+			ip.SetID(uint16(t.fragmentID.Add(1)))
+		}
+		return fragmentIPv4Packet(ip, uint32(mtu), 0)
+	case splitIPv6:
+		return fragmentIPv6Packet(header.IPv6(packet), uint32(mtu), t.fragmentID.Add(1), 0)
+	default:
+		return nil, true
+	}
+}
+
+func (q *OutboundQueue) WriteBuffers(buffers []*buf.Buffer) {
+	mtu := q.mtu()
+	var unresolved *buf.Buffer
+	pending := buffers[:0]
 	for _, buffer := range buffers {
-		if buffer.IsEmpty() || q.datagram.full() {
+		if buffer.IsEmpty() || q.tun.ethernet && !goIPHeaderComplete(buffer.Bytes()) {
 			buffer.Release()
 			continue
 		}
-		q.pushLocked(&q.datagram, buffer, nil, 0)
+		if q.tun.ethernet {
+			_, resolved := q.tun.linkDestination(buffer.Bytes())
+			if !resolved {
+				if unresolved != nil {
+					unresolved.Release()
+				}
+				unresolved = buffer
+				continue
+			}
+		}
+		if buffer.Len() > mtu {
+			fragments, ok := q.tun.segmentForMTU(buffer.Bytes(), mtu, false)
+			if !ok {
+				buffer.Release()
+				continue
+			}
+			if fragments != nil {
+				q.enqueueDatagrams(pending)
+				pending = pending[:0]
+				q.enqueue(buffer, fragments, goOutboundDatagram, nil, 0)
+				continue
+			}
+		}
+		if q.tun.linkHeaderLength > 0 {
+			buffer = q.tun.prependLinkHeader(buffer)
+		}
+		pending = append(pending, buffer)
+	}
+	q.enqueueDatagrams(pending)
+	if unresolved != nil {
+		platformIO := q.tun.platformIO.Load()
+		if platformIO != nil {
+			platformIO.solicitPeer(unresolved.Bytes())
+		}
+		unresolved.Release()
+	}
+}
+
+func (q *OutboundQueue) enqueueDatagrams(packets []*buf.Buffer) {
+	if len(packets) == 0 {
+		return
+	}
+	q.access.Lock()
+	wasEmpty := q.emptyLocked()
+	if !q.closed.Load() {
+		for len(packets) != 0 && !q.datagram.full() {
+			q.datagram.push(packets[0], nil, 0)
+			packets = packets[1:]
+		}
 	}
 	notify := wasEmpty && !q.emptyLocked()
 	q.access.Unlock()
+	buf.ReleaseMulti(packets)
 	if notify {
 		q.readerWake.notify()
 	}
@@ -140,6 +229,18 @@ func (q *OutboundQueue) popLocked() (*buf.Buffer, *GoConn, uint64) {
 }
 
 func (q *OutboundQueue) enqueue(packet *buf.Buffer, fragments [][]byte, class goOutboundClass, owner *GoConn, segmentEnd uint64) error {
+	single := [1]*buf.Buffer{packet}
+	frames := single[:]
+	if fragments != nil {
+		frames = make([]*buf.Buffer, len(fragments))
+		for i, fragment := range fragments {
+			frame := q.tun.newOutboundFrame(len(fragment))
+			common.Must1(frame.Write(fragment))
+			q.tun.encodeLinkHeader(frame.Bytes(), ForwardFrameMeta{})
+			frames[i] = frame
+		}
+		packet.Release()
+	}
 	q.access.Lock()
 	ring := &q.control
 	switch class {
@@ -154,40 +255,33 @@ func (q *OutboundQueue) enqueue(packet *buf.Buffer, fragments [][]byte, class go
 		err = errGoFrameDropped
 	case ring.full() && class == goOutboundData:
 		err = errGoTransmitBlocked
-	case ring.capacity-ring.count < max(len(fragments), 1):
+	case ring.full():
 		err = errGoFrameDropped
 	}
 	if err != nil {
 		q.access.Unlock()
-		packet.Release()
+		buf.ReleaseMulti(frames)
 		return err
 	}
 	wasEmpty := q.emptyLocked()
-	if fragments == nil {
-		q.pushLocked(ring, packet, owner, segmentEnd)
-	} else {
-		for _, fragment := range fragments {
-			fragmentPacket := q.tun.newOutboundPacket(len(fragment))
-			common.Must1(fragmentPacket.Write(fragment))
-			q.pushLocked(ring, fragmentPacket, owner, segmentEnd)
+	for index, frame := range frames {
+		if owner != nil {
+			owner.frameEnqueued(frame.Len())
 		}
-		packet.Release()
+		end := uint64(0)
+		if index == len(frames)-1 {
+			end = segmentEnd
+		}
+		ring.push(frame, owner, end)
+	}
+	if class == goOutboundData {
+		q.dataQueued.Add(int32(len(frames)))
 	}
 	q.access.Unlock()
 	if wasEmpty {
 		q.readerWake.notify()
 	}
 	return nil
-}
-
-func (q *OutboundQueue) pushLocked(ring *goPacketRing, packet *buf.Buffer, owner *GoConn, segmentEnd uint64) {
-	if owner != nil {
-		owner.frameEnqueued(packet.Len())
-	}
-	if ring == &q.data {
-		q.dataQueued.Add(1)
-	}
-	ring.push(packet, owner, segmentEnd)
 }
 
 const goPacketRingInitialSize = 16
@@ -214,12 +308,16 @@ func (r *goPacketRing) empty() bool {
 }
 
 func (r *goPacketRing) full() bool {
-	return r.count == r.capacity
+	return r.count >= r.capacity
 }
 
 func (r *goPacketRing) push(packet *buf.Buffer, owner *GoConn, segmentEnd uint64) {
 	if r.count == len(r.entries) {
-		entries := make([]goPacketEntry, min(max(2*len(r.entries), goPacketRingInitialSize), r.capacity))
+		size := max(2*len(r.entries), goPacketRingInitialSize)
+		if r.count < r.capacity {
+			size = min(size, r.capacity)
+		}
+		entries := make([]goPacketEntry, size)
 		copied := copy(entries, r.entries[r.head:])
 		copy(entries[copied:], r.entries[:r.head])
 		r.entries = entries

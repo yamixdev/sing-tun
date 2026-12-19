@@ -34,8 +34,11 @@ const (
 	flowSweepInterval = 30 * time.Second
 	flowSweepLimit    = flowTableCapacity / int(flowTombstoneTimeout/flowSweepInterval)
 
+	mapShrinkThreshold = 256
+	mapShrinkRatio     = 4
+
 	flowHoldCapacity = 512
-	flowHoldPerFlow  = 16
+	flowHoldPerFlow  = 128
 )
 
 type ForwardWriteback interface {
@@ -45,9 +48,11 @@ type ForwardWriteback interface {
 
 type ForwardFrameMeta struct {
 	needsChecksum  bool
+	dataValid      bool
 	checksumStart  uint16
 	checksumOffset uint16
 	gsoType        uint8
+	forwarded      bool
 	gsoSize        uint16
 }
 
@@ -168,6 +173,7 @@ type ForwardDispatcher struct {
 	stageCount      atomic.Int32
 	resetGeneration atomic.Uint32
 	dnsInFlight     chan struct{}
+	identification  atomic.Uint32
 }
 
 type stagedPort struct {
@@ -182,9 +188,10 @@ type heldPacket struct {
 }
 
 type flowJudgement struct {
-	key     flowKey
-	packets []heldPacket
-	verdict FlowVerdict
+	key       flowKey
+	packets   []heldPacket
+	verdict   FlowVerdict
+	exhausted bool
 }
 
 type ForwardStage struct {
@@ -193,9 +200,11 @@ type ForwardStage struct {
 	resume     func()
 	access     sync.Mutex
 	table      map[flowKey]*flowEntry
+	tablePeak  int
 	judging    map[flowKey]*flowJudgement
 	judged     []*flowJudgement
 	held       int
+	fragments  fragmentTable
 	lastSweep  int64
 	resetSeen  uint32
 
@@ -284,6 +293,7 @@ func (d *ForwardDispatcher) Close() {
 		clear(stage.judging)
 		stage.judged = nil
 		stage.held = 0
+		stage.fragments.reset()
 		stage.access.Unlock()
 	}
 	d.portsAccess.Lock()
@@ -315,7 +325,10 @@ func (s *ForwardStage) DispatchParsed(packet []byte, meta ForwardFrameMeta, pars
 }
 
 func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *ForwardFrameMeta) bool {
-	if parsed.fragment || !parsed.hasFlow {
+	if parsed.fragment && parsed.fragmentInfo.offset != 0 {
+		return s.dispatchFragment(packet, parsed, meta)
+	}
+	if !parsed.hasFlow {
 		return false
 	}
 	key := parsed.flowKey()
@@ -331,13 +344,16 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 			if remove {
 				s.removeEntry(key, entry, FlowCloseReset)
 			}
+			if parsed.fragment {
+				s.resolveFragments(parsed, key, handled, now)
+			}
 			return handled
 		}
 	}
 	judgement, judging := s.judging[key]
 	if judging {
-		if len(judgement.packets) < flowHoldPerFlow {
-			s.hold(judgement, packet, parsed, meta)
+		if len(judgement.packets) < flowHoldPerFlow && s.hold(judgement, packet, parsed, meta) && parsed.fragment {
+			s.fragments.pend(parsed.fragmentKey(), parsed.fragmentInfo, now)
 		}
 		return true
 	}
@@ -349,6 +365,9 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 	if !s.hold(judgement, packet, parsed, meta) {
 		return true
 	}
+	if parsed.fragment {
+		s.fragments.pend(parsed.fragmentKey(), parsed.fragmentInfo, now)
+	}
 	s.judging[key] = judgement
 	var firstPacket []byte
 	if parsed.protocol == uint8(header.UDPProtocolNumber) {
@@ -356,6 +375,48 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 	}
 	go s.judge(judgement, firstPacket)
 	return true
+}
+
+func (s *ForwardStage) dispatchFragment(packet []byte, parsed *forwardPacket, meta *ForwardFrameMeta) bool {
+	now := s.dispatcher.now()
+	s.access.Lock()
+	defer s.access.Unlock()
+	entry := s.fragments.lookup(parsed.fragmentKey(), parsed.fragmentInfo, now)
+	if entry == nil {
+		return false
+	}
+	if entry.pending {
+		return s.fragments.hold(entry, packet, meta)
+	}
+	if !entry.flow.closed.Load() {
+		s.forwardToPort(entry.flow, parsed, packet, meta)
+	}
+	return true
+}
+
+func (s *ForwardStage) resolveFragments(parsed *forwardPacket, key flowKey, handled bool, now int64) []heldPacket {
+	var (
+		flow *forwardFlow
+		rule *rewriteRule
+	)
+	entry := s.table[key]
+	if entry != nil && entry.action == ActionFlow && !entry.flow.closed.Load() {
+		flow = entry.flow
+		rule = &flow.forwardRule
+	}
+	held := s.fragments.resolve(parsed.fragmentKey(), parsed.fragmentInfo, flow, rule, now)
+	if flow == nil {
+		if handled {
+			return nil
+		}
+		return held
+	}
+	for index := range held {
+		fragment := &held[index]
+		fragmentParsed, _ := parseForwardPacket(fragment.packet)
+		s.forwardToPort(flow, &fragmentParsed, fragment.packet, &fragment.meta)
+	}
+	return nil
 }
 
 func (s *ForwardStage) hold(judgement *flowJudgement, packet []byte, parsed *forwardPacket, meta *ForwardFrameMeta) bool {
@@ -407,8 +468,12 @@ func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFram
 			held := &judgement.packets[index]
 			parsed, _ := parseForwardPacket(held.packet)
 			parsed.transport = parsed.transport[:held.transportLength]
-			if !s.install(judgement.key, &parsed, held.packet, &held.meta, judgement.verdict, now) {
+			handled := s.install(judgement, &parsed, held.packet, &held.meta, now)
+			if !handled {
 				unhandled = append(unhandled, *held)
+			}
+			if parsed.fragment {
+				unhandled = append(unhandled, s.resolveFragments(&parsed, judgement.key, handled, now)...)
 			}
 		}
 	}
@@ -462,16 +527,10 @@ func (s *ForwardStage) handleHit(entry *flowEntry, packet *forwardPacket, raw []
 		}
 		return true, false
 	case ActionAccept:
-		if packet.protocol == uint8(header.TCPProtocolNumber) {
-			if packet.tcpFlags&header.TCPFlagRst != 0 {
-				return false, true
-			}
-			if packet.tcpFlags&header.TCPFlagSyn == 0 {
-				return false, true
-			}
-		} else if packet.protocol == uint8(header.UDPProtocolNumber) {
-			packet.verdict = entry.verdict
+		if packet.protocol == uint8(header.TCPProtocolNumber) && (packet.tcpFlags&header.TCPFlagSyn == 0 || packet.tcpFlags&header.TCPFlagRst != 0) {
+			return false, true
 		}
+		packet.verdict = entry.verdict
 		entry.deadline = now + int64(entry.idle)
 		return false, false
 	case ActionReject:
@@ -484,20 +543,23 @@ func (s *ForwardStage) handleHit(entry *flowEntry, packet *forwardPacket, raw []
 	}
 }
 
-func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta, verdict FlowVerdict, now int64) bool {
+func (s *ForwardStage) install(judgement *flowJudgement, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta, now int64) bool {
+	if judgement.exhausted {
+		s.stageReject(packet, raw, meta)
+		return true
+	}
 	d := s.dispatcher
+	key := judgement.key
 	existing, loaded := s.table[key]
 	if loaded {
 		if entryExpired(existing, now) {
 			s.removeEntry(key, existing, FlowCloseTimeout)
 		} else {
-			handled, remove := s.handleHit(existing, packet, raw, now, meta)
-			if remove {
-				s.removeEntry(key, existing, FlowCloseReset)
-			}
+			handled, _ := s.handleHit(existing, packet, raw, now, meta)
 			return handled
 		}
 	}
+	verdict := judgement.verdict
 	switch verdict.Action {
 	case ActionFlow:
 		if verdict.Port != nil {
@@ -510,11 +572,11 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 				return true
 			}
 			if result == createFlowExhausted {
+				judgement.exhausted = true
 				if now-s.exhaustedLogAt >= int64(exhaustedLogInterval) {
 					s.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				s.installSimple(key, ActionReject, packet.protocol, now)
 				s.stageReject(packet, raw, meta)
 				return true
 			}
@@ -529,7 +591,7 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 		s.installSimple(key, ActionDrop, packet.protocol, now)
 		return true
 	case ActionHijackDNS:
-		if packet.protocol == uint8(header.UDPProtocolNumber) {
+		if packet.protocol == uint8(header.UDPProtocolNumber) && !packet.fragment {
 			d.hijackDNSPacket(packet, s.resetSeen)
 			return true
 		}
@@ -551,9 +613,7 @@ func (s *ForwardStage) installSimple(key flowKey, action FlowAction, protocol ui
 func (s *ForwardStage) installAccept(key flowKey, packet *forwardPacket, verdict FlowVerdict, now int64) {
 	entry := s.installSimple(key, ActionAccept, packet.protocol, now)
 	entry.verdict = verdict
-	if packet.protocol == uint8(header.UDPProtocolNumber) {
-		packet.verdict = verdict
-	}
+	packet.verdict = verdict
 }
 
 func (d *ForwardDispatcher) acceptedVerdict(protocol uint8, source netip.AddrPort, destination netip.AddrPort) (FlowVerdict, bool) {
@@ -624,13 +684,6 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if !portAddress.IsValid() {
 		return nil, createFlowUnsupported
 	}
-	effectiveMTU := verdict.Port.PortMTU()
-	if s.dispatcher.mtu != 0 && (effectiveMTU == 0 || s.dispatcher.mtu < effectiveMTU) {
-		effectiveMTU = s.dispatcher.mtu
-	}
-	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
-		return nil, createFlowUnsupported
-	}
 	isICMP := isICMPProtocol(packet.protocol)
 	clientDestinationAddress := packet.destination.Addr()
 	clientDestinationPort := packet.destination.Port()
@@ -644,6 +697,22 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	}
 	if verdict.Destination.Port() != 0 && !isICMP {
 		serverPort = verdict.Destination.Port()
+	}
+	clientMTU := s.dispatcher.mtu
+	if link, ok := s.writeback.(PortWithPathMTU); ok {
+		clientMTU = link.PathMTU(packet.source.Addr())
+	}
+	var effectiveMTU uint32
+	if link, ok := portCapability[PortWithPathMTU](verdict.Port); ok {
+		effectiveMTU = link.PathMTU(serverAddress)
+	} else {
+		effectiveMTU = verdict.Port.PortMTU()
+	}
+	if clientMTU != 0 && (effectiveMTU == 0 || clientMTU < effectiveMTU) {
+		effectiveMTU = clientMTU
+	}
+	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
+		return nil, createFlowUnsupported
 	}
 	nat := s.dispatcher.natFor(verdict.Port)
 	if nat == nil {
@@ -813,7 +882,10 @@ func (o *stageReturnOutput) relayTooBig(packet *forwardPacket, mtu uint32) {
 }
 
 func (s *ForwardStage) stageTooBig(packet *forwardPacket, mtu uint32) {
-	s.writebackBatch = append(s.writebackBatch, buildICMPError(packet, ICMPErrorPacketTooBig, mtu, s.writeback.ReturnHeadroom()))
+	reply, ok := BuildICMPError(packet.network, ICMPErrorPacketTooBig, netip.Addr{}, mtu, s.writeback.ReturnHeadroom())
+	if ok {
+		s.writebackBatch = append(s.writebackBatch, reply)
+	}
 }
 
 func (s *ForwardStage) forwardToPort(flow *forwardFlow, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta) {
@@ -834,35 +906,29 @@ func relayFlow(output relayOutput, log logger.Logger, flow *forwardFlow, rule *r
 			}
 		}
 	}
-	if effectiveMTU != 0 && uint32(len(raw)) > effectiveMTU {
-		if packet.protocol == uint8(header.TCPProtocolNumber) {
-			headerLength, segmentSize, segmentable := tcpSegmentSize(packet, raw, effectiveMTU)
-			if segmentable {
-				countRelay(flow, len(raw), reverse)
-				rewritePacket(packet, rule, flow.effectiveMTU)
-				err := segmentTCP(output, packet, raw, headerLength, segmentSize)
-				if err != nil {
-					log.Trace(E.Cause(err, "segment packet"))
-				}
-				return
-			}
-		} else if packet.ipVersion == 4 && header.IPv4(packet.network).Flags()&header.IPv4FlagDontFragment == 0 {
-			countRelay(flow, len(raw), reverse)
-			rewritePacket(packet, rule, flow.effectiveMTU)
-			fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU, output.relayHeadroom())
-			if ok {
-				for _, fragment := range fragments {
-					output.relaySegment(fragment)
-				}
-			}
-			return
-		}
+	split := packet.splitForMTU(effectiveMTU, false)
+	if split.kind == splitTooBig {
 		output.relayTooBig(packet, flow.effectiveMTU)
 		return
 	}
 	countRelay(flow, len(raw), reverse)
 	rewritePacket(packet, rule, flow.effectiveMTU)
-	output.relayPacket(raw)
+	switch split.kind {
+	case splitTCP:
+		err := segmentTCP(output, packet, raw, split.headerLength, split.segmentSize)
+		if err != nil {
+			log.Trace(E.Cause(err, "segment packet"))
+		}
+	case splitIPv4:
+		fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU, output.relayHeadroom())
+		if ok {
+			for _, fragment := range fragments {
+				output.relaySegment(fragment)
+			}
+		}
+	default:
+		output.relayPacket(raw)
+	}
 }
 
 func countRelay(flow *forwardFlow, n int, reverse bool) {
@@ -947,6 +1013,7 @@ func (s *ForwardStage) resetLocked() {
 	clear(s.judged)
 	s.judged = s.judged[:0]
 	s.held = 0
+	s.fragments.reset()
 }
 
 func (s *ForwardStage) Flush() {
@@ -1060,6 +1127,9 @@ func (s *ForwardStage) insertEntry(key flowKey, entry *flowEntry, now int64) {
 		s.evictEntries(now)
 	}
 	s.table[key] = entry
+	if len(s.table) > s.tablePeak {
+		s.tablePeak = len(s.table)
+	}
 }
 
 func (s *ForwardStage) evictEntries(now int64) {
@@ -1100,6 +1170,14 @@ func (s *ForwardStage) sweep(now int64) {
 			break
 		}
 	}
+	if s.tablePeak > mapShrinkThreshold && len(s.table) <= s.tablePeak/mapShrinkRatio {
+		table := make(map[flowKey]*flowEntry, len(s.table))
+		for key, entry := range s.table {
+			table[key] = entry
+		}
+		s.table = table
+		s.tablePeak = len(table)
+	}
 }
 
 func isICMPProtocol(protocol uint8) bool {
@@ -1107,9 +1185,10 @@ func isICMPProtocol(protocol uint8) bool {
 }
 
 type portReturn struct {
-	dispatcher *ForwardDispatcher
-	nat        *portNAT
-	fragments  fragmentTable
+	dispatcher     *ForwardDispatcher
+	nat            *portNAT
+	fragmentAccess sync.Mutex
+	fragments      fragmentTable
 }
 
 func (r *portReturn) ReturnHeadroom() int {
@@ -1163,7 +1242,11 @@ func (o *returnOutput) relaySegment(segment []byte) {
 }
 
 func (o *returnOutput) relayTooBig(packet *forwardPacket, mtu uint32) {
-	err := o.returnPath.nat.port.WritePackets([][]byte{buildICMPError(packet, ICMPErrorPacketTooBig, mtu, 0)})
+	reply, ok := BuildICMPError(packet.network, ICMPErrorPacketTooBig, netip.Addr{}, mtu, 0)
+	if !ok {
+		return
+	}
+	err := o.returnPath.nat.port.WritePackets([][]byte{reply})
 	if err != nil {
 		o.returnPath.dispatcher.logger.Trace(E.Cause(err, "write packet too big"))
 	}

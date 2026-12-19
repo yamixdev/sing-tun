@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +38,8 @@ type Go struct {
 	engines                []*goEngine
 	closed                 atomic.Bool
 	validateChecksum       bool
+	forwardMulticast       bool
+	profile                goProfile
 }
 
 func NewGo(options StackOptions) (*Go, error) {
@@ -55,6 +56,7 @@ func NewGo(options StackOptions) (*Go, error) {
 		handler:              options.Handler,
 		logger:               options.Logger,
 		broadcastAddr:        BroadcastAddr(options.TunOptions.Inet4Address),
+		forwardMulticast:     options.ForwardMulticast,
 		inet4LoopbackAddress: options.TunOptions.Inet4LoopbackAddress,
 		inet6LoopbackAddress: options.TunOptions.Inet6LoopbackAddress,
 		icmpTimeout:          options.ICMPTimeout,
@@ -64,6 +66,8 @@ func NewGo(options StackOptions) (*Go, error) {
 			Filtering:       options.UDPFiltering,
 			MaxSize:         options.UDPNATMax,
 			InterfaceFinder: options.InterfaceFinder,
+			Logger:          options.Logger,
+			MemoryPressure:  options.MemoryPressure,
 		},
 		memoryPressure: options.MemoryPressure,
 		directory: goFlowDirectory{
@@ -73,6 +77,15 @@ func NewGo(options StackOptions) (*Go, error) {
 			tcpLocals:  make(map[netip.AddrPort]uint32),
 			reserved:   make(map[goPortKey]struct{}),
 		},
+	}
+	bufferProfile := options.BufferProfile
+	if bufferProfile == BufferProfileDefault {
+		bufferProfile = goDefaultBufferProfile
+	}
+	if bufferProfile == BufferProfileCompact {
+		stack.profile = goCompactProfile
+	} else {
+		stack.profile = goFullProfile
 	}
 	if len(options.TunOptions.Inet4Address) > 0 {
 		stack.inet4Address = options.TunOptions.Inet4Address[0].Addr()
@@ -84,7 +97,7 @@ func NewGo(options StackOptions) (*Go, error) {
 	if isMemoryTun {
 		stack.validateChecksum = true
 		stack.queueFactory = func(current *Go) ([]goPlatformIO, error) {
-			return []goPlatformIO{&goMemoryIO{stack: current, tun: memoryTun, handed: make([]*buf.Buffer, 0, goReadBatch), blocked: make(map[*OutboundQueue]*goBlockedWriters)}}, nil
+			return []goPlatformIO{&goMemoryIO{stack: current, tun: memoryTun, handed: make([]*buf.Buffer, 0, current.profile.readBatch), blocked: make(map[*OutboundQueue]*goBlockedWriters)}}, nil
 		}
 	}
 	return stack, nil
@@ -116,11 +129,7 @@ func (s *Go) Start() error {
 		udpNATOptions.Prepare = s.prepareUDPConnection
 		maxSize := udpNATOptions.MaxSize
 		if maxSize == 0 {
-			if runtime.GOOS == "ios" {
-				maxSize = 4096
-			} else {
-				maxSize = 16384
-			}
+			maxSize = s.profile.udpNATMax
 		}
 		if udpNATOptions.Mapping == NATMappingAddressAndPortDependent {
 			natCount = min(uint32(len(queues)), maxSize)
@@ -133,6 +142,7 @@ func (s *Go) Start() error {
 				udpNATOptions.MaxSize++
 			}
 			udpNat := NewUDPNat(udpNATOptions)
+			udpNat.queueLimit /= int64(natCount)
 			err = udpNat.Start()
 			if err != nil {
 				udpNat.Close()
@@ -181,6 +191,10 @@ func (s *Go) PortMTU() uint32 {
 	return uint32(s.mtu)
 }
 
+func (s *Go) UpstreamPort() any {
+	return s.tun
+}
+
 func (s *Go) AttachReturn(returnPath Return) error {
 	return s.dispatcher.attachReturn(returnPath)
 }
@@ -194,7 +208,7 @@ func (s *Go) WritePackets(packets [][]byte) error {
 	platformIO := s.engines[0].platformIO
 	var writeErr error
 	for _, packet := range packets {
-		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writeDatagram(packet, ForwardFrameMeta{})))
+		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writeDatagram(packet, ForwardFrameMeta{forwarded: true})))
 	}
 	return writeErr
 }
